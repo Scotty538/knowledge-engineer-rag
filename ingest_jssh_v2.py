@@ -1,25 +1,19 @@
-import os
-import glob
-import re
 
+import os
+import re
+from pathlib import Path
+
+import tiktoken
 from dotenv import load_dotenv
 from openai import AzureOpenAI
 
 from azure.core.credentials import AzureKeyCredential
 from azure.search.documents import SearchClient
 from azure.search.documents.indexes import SearchIndexClient
-from azure.search.documents.indexes.models import (
-    SearchIndex,
-    SearchField,
-    SearchFieldDataType,
-    VectorSearch,
-    HnswAlgorithmConfiguration,
-    VectorSearchProfile,
-)
 
 
 # ---------------------------------------------------------
-# Configuration
+# CONFIGURATION
 # ---------------------------------------------------------
 
 load_dotenv()
@@ -27,25 +21,26 @@ load_dotenv()
 SEARCH_ENDPOINT = os.environ["AZURE_SEARCH_ENDPOINT"]
 SEARCH_KEY = os.environ["AZURE_SEARCH_KEY"]
 
-INDEX_NAME = "jssh-policy"
+INDEX_NAME = "map-policy-v2"
 
 EMBEDDING_DEPLOYMENT = os.environ[
     "AZURE_FOUNDRY_EMBEDDING_MODEL"
 ]
 
-VECTOR_DIMENSIONS = 1536
-
-INPUT_DIR = "docs/jssh_chunks"
+INPUT_DIR = Path("docs/map_chunks")
 
 BATCH_SIZE = 50
 
-# Maximum approximate words for an embedding chunk.
-# This is deliberately well below the 8192-token limit.
-MAX_WORDS = 3000
+VECTOR_DIMENSIONS = 1536
+MAX_EMBEDDING_TOKENS = 8192
+
+# Set False after checking the document counts.
+
+DRY_RUN = False
 
 
 # ---------------------------------------------------------
-# Azure OpenAI
+# AZURE OPENAI
 # ---------------------------------------------------------
 
 client = AzureOpenAI(
@@ -56,352 +51,250 @@ client = AzureOpenAI(
 
 
 # ---------------------------------------------------------
-# Azure AI Search
+# AZURE AI SEARCH
 # ---------------------------------------------------------
+
+credential = AzureKeyCredential(SEARCH_KEY)
 
 index_client = SearchIndexClient(
     endpoint=SEARCH_ENDPOINT,
-    credential=AzureKeyCredential(SEARCH_KEY),
+    credential=credential,
 )
+
+# Verify the index already exists.
+# Do not recreate or modify its schema.
+
+index = index_client.get_index(INDEX_NAME)
+
+vector_field = next(
+    (field for field in index.fields
+     if field.name == "content_vector"),
+    None,
+)
+
+if (
+    vector_field is None
+    or vector_field.vector_search_dimensions
+    != VECTOR_DIMENSIONS
+):
+    raise ValueError(
+        "Index vector configuration does not match."
+    )
 
 search_client = SearchClient(
     endpoint=SEARCH_ENDPOINT,
     index_name=INDEX_NAME,
-    credential=AzureKeyCredential(SEARCH_KEY),
+    credential=credential,
 )
 
 
 # ---------------------------------------------------------
-# Create index
+# PARSE CHUNK METADATA
 # ---------------------------------------------------------
 
-fields = [
-    SearchField(
-        name="id",
-        type=SearchFieldDataType.String,
-        key=True,
-    ),
-
-    SearchField(
-        name="content",
-        type=SearchFieldDataType.String,
-        searchable=True,
-    ),
-
-    SearchField(
-        name="title",
-        type=SearchFieldDataType.String,
-        searchable=True,
-    ),
-
-    SearchField(
-        name="benefit",
-        type=SearchFieldDataType.String,
-        searchable=True,
-        filterable=True,
-    ),
-
-    SearchField(
-        name="source",
-        type=SearchFieldDataType.String,
-        searchable=True,
-        filterable=True,
-    ),
-
-    SearchField(
-        name="url",
-        type=SearchFieldDataType.String,
-    ),
-
-    SearchField(
-        name="section",
-        type=SearchFieldDataType.String,
-        searchable=True,
-        filterable=True,
-    ),
-
-    SearchField(
-        name="content_vector",
-        type=SearchFieldDataType.Collection(
-            SearchFieldDataType.Single
-        ),
-        searchable=True,
-        vector_search_dimensions=VECTOR_DIMENSIONS,
-        vector_search_profile_name="default-profile",
-    ),
-]
-
-
-vector_search = VectorSearch(
-    algorithms=[
-        HnswAlgorithmConfiguration(
-            name="hnsw"
-        )
-    ],
-    profiles=[
-        VectorSearchProfile(
-            name="default-profile",
-            algorithm_configuration_name="hnsw",
-        )
-    ],
-)
-
-
-index = SearchIndex(
-    name=INDEX_NAME,
-    fields=fields,
-    vector_search=vector_search,
-)
-
-
-print(f"Creating/updating index: {INDEX_NAME}")
-
-index_client.create_or_update_index(index)
-
-
-# ---------------------------------------------------------
-# Parse one YAML chunk block
-# ---------------------------------------------------------
-
-def parse_chunk_block(block):
-
-    parts = block.split("---", 1)
-
-    if len(parts) != 2:
-        return None
-
-    front_matter = parts[0].strip()
-    content = parts[1].strip()
+def parse_chunk_block(front_matter, content):
+    """Convert one Markdown chunk into an Azure document."""
 
     metadata = {}
 
     for line in front_matter.splitlines():
-
         if ":" not in line:
             continue
 
         key, value = line.split(":", 1)
-
         metadata[key.strip()] = value.strip()
 
-    if not content:
-        return None
+    content = content.strip()
+    chunk_id = metadata.get("chunk_id", "")
 
-    return metadata, content
-
-
-# ---------------------------------------------------------
-# Split very large chunks
-# ---------------------------------------------------------
-
-def split_large_chunk(content):
-
-    words = content.split()
-
-    if len(words) <= MAX_WORDS:
-        return [content]
-
-    pieces = []
-
-    for i in range(
-        0,
-        len(words),
-        MAX_WORDS
-    ):
-        piece = " ".join(
-            words[i:i + MAX_WORDS]
+    if not content or not chunk_id:
+        raise ValueError(
+            "Chunk has missing content or chunk_id."
         )
-        pieces.append(piece)
 
-    return pieces
+    return {
+        "id": chunk_id,
+        "content": content,
+        "title": metadata.get("title", ""),
+        "source": metadata.get("source", ""),
+        "url": metadata.get("url", ""),
+        "section": metadata.get("section", ""),
+    }
 
 
 # ---------------------------------------------------------
-# Load ALL chunks
+# LOAD ALL CHUNKS RECURSIVELY
 # ---------------------------------------------------------
 
-files = sorted(
-    glob.glob(
-        os.path.join(
-            INPUT_DIR,
-            "*.md"
+def load_chunks():
+
+    files = sorted(INPUT_DIR.rglob("*_chunks.md"))
+
+    if not files:
+        raise FileNotFoundError(
+            f"No chunk files found in {INPUT_DIR}"
         )
-    )
-)
 
-print()
-print(f"Found {len(files)} chunk files.")
-print()
+    print(f"Found {len(files)} chunk files.")
 
+    documents = []
+    seen_ids = set()
 
-documents = []
+    # Match YAML delimiters on their own lines.
+    # The chunker writes:
+    # ---
+    # metadata
+    # ---
+    # content
+    # ---
+    # metadata
+    # ---
+    # content
+    delimiter = re.compile(r"(?m)^---[ \t]*$")
 
-large_chunks = 0
+    for filepath in files:
 
+        text = filepath.read_text(encoding="utf-8")
 
-for filepath in files:
+        parts = delimiter.split(text)
 
-    filename = os.path.basename(filepath)
-
-    with open(
-        filepath,
-        "r",
-        encoding="utf-8"
-    ) as f:
-        text = f.read()
-
-    # Each chunk is separated by ---
-    blocks = text.split("---")
-
-    # The file starts with --- so the useful blocks occur
-    # in groups of metadata/content.
-    i = 1
-
-    while i < len(blocks):
-
-        front_matter = blocks[i].strip()
-
-        if not front_matter:
-            i += 1
-            continue
-
-        if i + 1 >= len(blocks):
-            break
-
-        content = blocks[i + 1].strip()
-
-        metadata = {}
-
-        for line in front_matter.splitlines():
-
-            if ":" not in line:
-                continue
-
-            key, value = line.split(
-                ":",
-                1
+        # The first part should be empty because the
+        # file starts with a YAML delimiter.
+        if parts[0].strip():
+            raise ValueError(
+                f"Unexpected text before metadata: {filepath}"
             )
 
-            metadata[key.strip()] = value.strip()
+        parts = parts[1:]
 
-        if not content:
-            i += 2
-            continue
-
-        chunk_number = metadata.get(
-            "chunk_id",
-            "0"
-        )
-
-        base_name = os.path.splitext(
-            filename
-        )[0]
-
-        base_name = re.sub(
-            r"_chunks$",
-            "",
-            base_name
-        )
-
-        pieces = split_large_chunk(
-            content
-        )
-
-        if len(pieces) > 1:
-            large_chunks += 1
-
-        for piece_number, piece in enumerate(
-            pieces,
-            start=1
-        ):
-
-            document_id = (
-                f"jssh_"
-                f"{base_name}_"
-                f"{chunk_number}_"
-                f"{piece_number}"
+        if len(parts) % 2 != 0:
+            raise ValueError(
+                f"Malformed chunk boundaries: {filepath}"
             )
 
-            documents.append({
-                "id": document_id,
+        for i in range(0, len(parts), 2):
 
-                "content": piece,
+            document = parse_chunk_block(
+                parts[i],
+                parts[i + 1],
+            )
 
-                "title": metadata.get(
-                    "title",
-                    ""
-                ),
+            if document["id"] in seen_ids:
+                raise ValueError(
+                    f"Duplicate ID: {document['id']}"
+                )
 
-                "benefit": metadata.get(
-                    "benefit",
-                    "JSSH"
-                ),
+            seen_ids.add(document["id"])
+            documents.append(document)
 
-                "source": metadata.get(
-                    "source",
-                    ""
-                ),
-
-                "url": metadata.get(
-                    "url",
-                    ""
-                ),
-
-                "section": metadata.get(
-                    "section",
-                    ""
-                ),
-            })
-
-        i += 2
-
-
-print(
-    f"Loaded {len(documents)} chunks."
-)
-
-if large_chunks:
-    print(
-        f"Large chunks split: {large_chunks}"
-    )
-
-print()
-print("Generating embeddings...")
-print()
+    return documents
 
 
 # ---------------------------------------------------------
-# Generate embeddings
+# VALIDATE EMBEDDING TOKEN LENGTHS
 # ---------------------------------------------------------
 
-for i in range(
-    0,
-    len(documents),
-    BATCH_SIZE
-):
+encoding = tiktoken.get_encoding("cl100k_base")
 
-    batch = documents[
-        i:i + BATCH_SIZE
-    ]
+
+def validate_documents(documents):
+
+    total_tokens = 0
+    longest = 0
+
+    for document in documents:
+
+        # This is an estimate using the tokenizer family
+        # used by text-embedding-3-small.
+        token_count = len(
+            encoding.encode(document["content"])
+        )
+
+        total_tokens += token_count
+        longest = max(longest, token_count)
+
+        if token_count > MAX_EMBEDDING_TOKENS:
+            raise ValueError(
+                f"Chunk {document['id']} contains "
+                f"{token_count} tokens. "
+                "Split this chunk before embedding."
+            )
+
+    print(f"Validated documents: {len(documents)}")
+    print(f"Approximate total tokens: {total_tokens:,}")
+    print(f"Largest chunk: {longest:,} tokens")
+
+
+# ---------------------------------------------------------
+# LOAD AND CHECK DOCUMENTS
+# ---------------------------------------------------------
+
+documents = load_chunks()
+
+validate_documents(documents)
+
+print(f"\nIndex: {INDEX_NAME}")
+print(f"Documents to index: {len(documents)}")
+
+if DRY_RUN:
+    print("\nDRY RUN: No embeddings or uploads performed.")
+    print("Set DRY_RUN = False to begin ingestion.")
+    raise SystemExit(0)
+
+
+# ---------------------------------------------------------
+# GENERATE EMBEDDINGS AND UPLOAD
+# ---------------------------------------------------------
+
+uploaded_count = 0
+failed_count = 0
+
+for i in range(0, len(documents), BATCH_SIZE):
+
+    batch = documents[i:i + BATCH_SIZE]
 
     texts = [
         document["content"]
         for document in batch
     ]
 
+    # Generate embeddings
     response = client.embeddings.create(
         model=EMBEDDING_DEPLOYMENT,
         input=texts,
     )
 
-    for document, embedding in zip(
-        batch,
-        response.data
-    ):
+    if len(response.data) != len(batch):
+        raise RuntimeError(
+            "Embedding response count mismatch."
+        )
 
-        document[
-            "content_vector"
-        ] = embedding.embedding
+    # Match embeddings to inputs using response indices.
+    for item in response.data:
+
+        vector = item.embedding
+
+        if len(vector) != VECTOR_DIMENSIONS:
+            raise ValueError(
+                "Incorrect embedding dimensions."
+            )
+
+        batch[item.index]["content_vector"] = vector
+
+    # Upload this batch immediately
+    results = search_client.upload_documents(
+        documents=batch
+    )
+
+    for result in results:
+        if result.succeeded:
+            uploaded_count += 1
+        else:
+            failed_count += 1
+            print(
+                f"FAILED: {result.key} "
+                f"{result.error_message}"
+            )
 
     completed = min(
         i + BATCH_SIZE,
@@ -409,73 +302,20 @@ for i in range(
     )
 
     print(
-        f"[{completed}/{len(documents)}] "
-        "embeddings generated"
+        f"[{completed}/{len(documents)}] processed | "
+        f"Uploaded: {uploaded_count} | "
+        f"Failed: {failed_count}"
     )
 
 
 # ---------------------------------------------------------
-# Upload
+# FINISHED
 # ---------------------------------------------------------
 
-print()
-print("Uploading chunks to Azure AI Search...")
-print()
-
-
-for i in range(
-    0,
-    len(documents),
-    BATCH_SIZE
-):
-
-    batch = documents[
-        i:i + BATCH_SIZE
-    ]
-
-    result = search_client.upload_documents(
-        documents=batch
-    )
-
-    failed = [
-        r
-        for r in result
-        if not r.succeeded
-    ]
-
-    completed = min(
-        i + BATCH_SIZE,
-        len(documents)
-    )
-
-    if failed:
-
-        print(
-            f"[{completed}/{len(documents)}] "
-            f"WARNING: {len(failed)} failed"
-        )
-
-        for failure in failed:
-            print(
-                failure.key,
-                failure.error_message
-            )
-
-    else:
-
-        print(
-            f"[{completed}/{len(documents)}] "
-            "uploaded"
-        )
-
-
-# ---------------------------------------------------------
-# Finished
-# ---------------------------------------------------------
-
-print()
-print("--------------------------------")
-print("JSSH ingestion complete.")
-print(f"Chunks indexed: {len(documents)}")
+print("\n--------------------------------")
+print("MAP ingestion complete.")
+print(f"Documents loaded: {len(documents)}")
+print(f"Uploaded successfully: {uploaded_count}")
+print(f"Failed uploads: {failed_count}")
 print(f"Index: {INDEX_NAME}")
 print("--------------------------------")

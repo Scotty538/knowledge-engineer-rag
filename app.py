@@ -1,28 +1,36 @@
+
 import subprocess
 import sys
 import streamlit as st
 
 
 st.set_page_config(
-    page_title="JSSH Knowledge Assistant",
+    page_title="Work and Income Knowledge Assistant",
     page_icon="🔎",
     layout="wide"
 )
 
-
-st.title("JSSH Knowledge Assistant")
+st.title("Work and Income Knowledge Assistant")
 
 st.write(
-    "Ask a question about Jobseeker Support using the Work and Income knowledge base."
+    "Ask questions about New Zealand Work and Income "
+    "benefits, eligibility, payments and policy."
 )
 
+st.caption(
+    "AI-generated answers based on the Work and Income "
+    "Manuals and Procedures (MAP). "
+    "For demonstration purposes only."
+)
 
 question = st.text_area(
     "Question",
-    placeholder="e.g. What rate of Jobseeker Support does a client receive while their partner is in prison if they have dependent children?",
+    placeholder=(
+        "e.g. Can someone receiving Jobseeker Support "
+        "also qualify for Accommodation Supplement?"
+    ),
     height=100
 )
-
 
 if st.button("Ask", type="primary"):
 
@@ -33,7 +41,6 @@ if st.button("Ask", type="primary"):
     with st.spinner("Searching the knowledge base..."):
 
         try:
-
             result = subprocess.run(
                 [sys.executable, "ask_jssh_v2.py"],
                 input=question + "\n",
@@ -53,14 +60,13 @@ if st.button("Ask", type="primary"):
 
             st.stop()
 
-    # Find the ANSWER section
+    # Extract answer and sources
     if "ANSWER" in output:
 
         answer_start = output.find("ANSWER")
         sources_start = output.find("SOURCES")
 
         if sources_start != -1:
-
             answer = output[
                 answer_start + len("ANSWER"):sources_start
             ].strip()
@@ -68,28 +74,19 @@ if st.button("Ask", type="primary"):
             sources = output[
                 sources_start + len("SOURCES"):
             ].strip()
-
         else:
-
             answer = output[
                 answer_start + len("ANSWER"):
             ].strip()
 
             sources = ""
-
     else:
-
         answer = output
         sources = ""
 
-
     st.subheader("Answer")
-
     st.markdown(answer)
 
-
     if sources:
-
         with st.expander("Sources", expanded=True):
-
-            st.markdown(sources)
+            st.text(sources)

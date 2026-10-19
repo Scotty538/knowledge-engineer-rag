@@ -27,7 +27,7 @@ chat_deployment = os.environ["AZURE_FOUNDRY_CHAT_MODEL"]
 
 search_client = SearchClient(
     endpoint=os.environ["AZURE_SEARCH_ENDPOINT"],
-    index_name="jssh-policy",
+    index_name="map-policy-v2",
     credential=AzureKeyCredential(
         os.environ["AZURE_SEARCH_KEY"]
     ),
@@ -69,11 +69,19 @@ results = search_client.search(
         "title",
         "section",
         "url",
-        "benefit",
     ],
 )
 
 results = list(results)
+
+print("\nRETRIEVED CHUNKS")
+print("-" * 60)
+
+for i, result in enumerate(results, start=1):
+    print(f"\n{i}. {result['title']}")
+    print(f"   Section: {result['section']}")
+    print(f"   Score: {result.get('@search.score', 0):.4f}")
+    print(f"   URL: {result['url']}")
 
 # -----------------------------
 # 3. Build context
